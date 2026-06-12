@@ -1,61 +1,23 @@
-import { summarize, toggleTodoById, type Todo } from './todo'
+import { createElement } from 'react'
+import { flushSync } from 'react-dom'
+import { createRoot, type Root } from 'react-dom/client'
+import { App } from './react-app'
+import type { Todo } from './todo'
 
-function renderTodoItem(todo: Todo, onToggle: () => void): HTMLLIElement {
-  const item = document.createElement('li')
-  item.classList.add(`priority-${todo.priority}`)
-  if (todo.done) item.classList.add('done')
-  const checkbox = document.createElement('input')
-  checkbox.type = 'checkbox'
-  checkbox.checked = todo.done
-  checkbox.addEventListener('change', onToggle)
-  item.appendChild(checkbox)
-  item.appendChild(document.createTextNode(todo.title))
-  return item
-}
+// createRoot may only be called once per container, but renderApp's contract
+// allows repeated calls on the same container — reuse the root
+const roots = new WeakMap<HTMLElement, Root>()
 
-function renderProgress(todos: Todo[]): HTMLDivElement {
-  const { total, completed } = summarize(todos)
-  const bar = document.createElement('div')
-  bar.setAttribute('role', 'progressbar')
-  const percent = Math.round((completed / total) * 100)
-  bar.setAttribute('aria-valuenow', String(percent))
-  const fill = document.createElement('div')
-  fill.className = 'progress-fill'
-  fill.style.width = `${percent}%`
-  bar.appendChild(fill)
-  return bar
-}
-
-function renderSummary(todos: Todo[]): HTMLParagraphElement {
-  const { total, active, completed } = summarize(todos)
-  const summary = document.createElement('p')
-  summary.setAttribute('role', 'status')
-  summary.textContent = `${total} total · ${active} active · ${completed} done`
-  return summary
+function getRoot(container: HTMLElement): Root {
+  const existing = roots.get(container)
+  if (existing) return existing
+  const root = createRoot(container)
+  roots.set(container, root)
+  return root
 }
 
 export function renderApp(container: HTMLElement, todos: Todo[]): void {
-  container.replaceChildren()
-  const heading = document.createElement('h1')
-  heading.textContent = 'Todos'
-  container.appendChild(heading)
-  const card = document.createElement('section')
-  card.className = 'todo-card'
-  if (todos.length === 0) {
-    const empty = document.createElement('p')
-    empty.className = 'empty-state'
-    empty.textContent = 'Nothing to do 🎉'
-    card.appendChild(empty)
-  } else {
-    const list = document.createElement('ul')
-    for (const todo of todos) {
-      list.appendChild(
-        renderTodoItem(todo, () => renderApp(container, toggleTodoById(todos, todo.id))),
-      )
-    }
-    card.appendChild(list)
-  }
-  card.appendChild(renderProgress(todos))
-  card.appendChild(renderSummary(todos))
-  container.appendChild(card)
+  const root = getRoot(container)
+  // flushSync keeps renderApp synchronous: callers query the DOM immediately
+  flushSync(() => root.render(createElement(App, { todos })))
 }

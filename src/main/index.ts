@@ -36,6 +36,9 @@ function createWindow(): BrowserWindow {
     if (!isSmoke) win.show()
   })
 
+  // Stop the review-gate taskbar flash once the user comes back.
+  win.on('focus', () => win.flashFrame(false))
+
   win.webContents.setWindowOpenHandler(({ url }) => {
     void shell.openExternal(url)
     return { action: 'deny' }

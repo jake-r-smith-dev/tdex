@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { CycleRecord, HarnessId, RunnerId, TddSnapshot } from '@shared/types'
+import type { CycleRecord, HarnessId, RunnerId, SessionKind, TddSnapshot } from '@shared/types'
 import type { TddCommand, TddCommandPayload } from '@shared/ipc'
 import { useStore } from '../store'
 import { ActivityFeed } from './ActivityFeed'
@@ -81,6 +81,14 @@ function FeatureForm(): React.JSX.Element {
   const [effort, setEffort] = useState('')
   const [starting, setStarting] = useState(false)
   const [shotsOn, setShotsOn] = useState(() => localStorage.getItem('tdex:shots-on') === 'true')
+  const [parallelOn, setParallelOn] = useState(
+    () => localStorage.getItem('tdex:parallel-on') === 'true'
+  )
+  const [vibeOn, setVibeOn] = useState(() => localStorage.getItem('tdex:vibe-on') === 'true')
+  const [skipPlanOn, setSkipPlanOn] = useState(
+    () => localStorage.getItem('tdex:skip-plan-on') === 'true'
+  )
+  const [kind, setKind] = useState<SessionKind>('feature')
 
   const selectedHarness = project.harnesses.find((h) => h.id === harnessId)
   const canStart = feature.trim().length > 0 && harnessId !== '' && runnerId !== '' && !starting
@@ -91,11 +99,15 @@ function FeatureForm(): React.JSX.Element {
     void window.tdex
       .startFeature({
         feature: feature.trim(),
+        kind,
         harnessId: harnessId as HarnessId,
         runnerId: runnerId as RunnerId,
         model: model.trim() || undefined,
         effort: effort || undefined,
-        uiShots: shotsOn || undefined
+        uiShots: shotsOn || undefined,
+        parallel: parallelOn || undefined,
+        vibe: vibeOn || undefined,
+        skipPlanReview: skipPlanOn || undefined
       })
       .catch((err: Error) => useStore.getState().setToast(err.message))
       .finally(() => setStarting(false))
@@ -103,15 +115,20 @@ function FeatureForm(): React.JSX.Element {
 
   return (
     <div className="feature-form">
-      <h2>What should we build?</h2>
+      <h2>{kind === 'refactor' ? 'What should we clean up?' : 'What should we build?'}</h2>
       <p className="muted">
-        Describe a feature. Your harness plans it, then writes one failing test at a time — tdex
-        proves every red and every green before anything moves forward.
+        {kind === 'refactor'
+          ? 'Describe a refactor. Your harness plans bite-size, behavior-preserving steps — tdex re-runs your whole suite after each one to prove nothing broke.'
+          : 'Describe a feature. Your harness plans it, then writes one failing test at a time — tdex proves every red and every green before anything moves forward.'}
       </p>
       <div className="composer">
         <textarea
           className="composer-input"
-          placeholder="e.g. Add a priority field to todos: high/normal/low, sorted high-first, defaulting to normal…"
+          placeholder={
+            kind === 'refactor'
+              ? 'e.g. Extract the date helpers into their own module and simplify TodoList rendering…'
+              : 'e.g. Add a priority field to todos: high/normal/low, sorted high-first, defaulting to normal…'
+          }
           value={feature}
           onChange={(e) => {
             setFeature(e.target.value)
@@ -128,6 +145,14 @@ function FeatureForm(): React.JSX.Element {
         />
         <div className="composer-toolbar">
           <div className="composer-controls">
+            <select
+              title="Session type"
+              value={kind}
+              onChange={(e) => setKind(e.target.value as SessionKind)}
+            >
+              <option value="feature">✨ feature</option>
+              <option value="refactor">🧹 refactor</option>
+            </select>
             <select
               title="Harness"
               value={harnessId}
@@ -215,7 +240,47 @@ function FeatureForm(): React.JSX.Element {
           />
           📸 Before/after UI screenshots
         </label>
+        <label className="shots-check">
+          <input
+            type="checkbox"
+            checked={parallelOn}
+            onChange={(e) => {
+              setParallelOn(e.target.checked)
+              localStorage.setItem('tdex:parallel-on', String(e.target.checked))
+            }}
+          />
+          ⚡ Parallel mode — write the next test while you review
+        </label>
+        <label className="shots-check" title={vibeOn ? 'Vibe mode already auto-approves the plan' : undefined}>
+          <input
+            type="checkbox"
+            checked={skipPlanOn || vibeOn}
+            disabled={vibeOn}
+            onChange={(e) => {
+              setSkipPlanOn(e.target.checked)
+              localStorage.setItem('tdex:skip-plan-on', String(e.target.checked))
+            }}
+          />
+          ⏩ Skip plan review — straight into the first test
+        </label>
+        <label className="shots-check">
+          <input
+            type="checkbox"
+            checked={vibeOn}
+            onChange={(e) => {
+              setVibeOn(e.target.checked)
+              localStorage.setItem('tdex:vibe-on', String(e.target.checked))
+            }}
+          />
+          😎 Vibe mode — auto-approve every proven gate
+        </label>
       </div>
+      {vibeOn && (
+        <p className="muted shots-hint">
+          Vibe mode still proves every red and green — it just stops waiting for your click. tdex
+          pauses (and flashes the taskbar) when a proof fails or a judgment call is needed.
+        </p>
+      )}
       {shotsOn && (
         <p className="muted shots-hint">
           While planning, the harness works out how to launch this app&apos;s dev server; tdex runs
@@ -248,6 +313,17 @@ function ActiveSession({ snapshot }: { snapshot: TddSnapshot }): React.JSX.Eleme
 
       {snapshot.plan && <StepList snapshot={snapshot} />}
 
+      {snapshot.vibe && (
+        <div className="lookahead-line muted">
+          <span>
+            😎 Vibe mode — auto-approving proven gates; tdex pauses when it needs you. Turn off in
+            session settings to take the wheel.
+          </span>
+        </div>
+      )}
+
+      {snapshot.parallel.lookAhead && <LookAheadLine la={snapshot.parallel.lookAhead} />}
+
       <PhaseCard snapshot={snapshot} />
 
       <ActivityFeed entries={snapshot.activity} open={snapshot.busy} />
@@ -258,6 +334,26 @@ function ActiveSession({ snapshot }: { snapshot: TddSnapshot }): React.JSX.Eleme
         </button>
       )}
     </>
+  )
+}
+
+/** Status of the background test being written ahead (parallel mode). */
+function LookAheadLine({
+  la
+}: {
+  la: NonNullable<TddSnapshot['parallel']['lookAhead']>
+}): React.JSX.Element {
+  const text =
+    la.status === 'running'
+      ? `writing the failing test for step ${la.index + 1} (“${la.title}”) in the background…`
+      : la.status === 'ready'
+        ? `step ${la.index + 1}'s failing test is ready — finish this step to review it`
+        : `look-ahead for step ${la.index + 1} failed; its test will be written normally`
+  return (
+    <div className="lookahead-line muted">
+      {la.status === 'running' && <span className="spinner spinner-sm" />}
+      <span>⚡ Look-ahead: {text}</span>
+    </div>
   )
 }
 
@@ -328,6 +424,22 @@ function SessionSettings({ snapshot }: { snapshot: TddSnapshot }): React.JSX.Ele
             Capture before/after UI screenshots (applies immediately)
           </label>
         )}
+        <label className="shots-check">
+          <input
+            type="checkbox"
+            checked={snapshot.parallel.enabled}
+            onChange={(e) => send('set-parallel', { enabled: e.target.checked })}
+          />
+          ⚡ Parallel look-ahead — write the next test while you review
+        </label>
+        <label className="shots-check">
+          <input
+            type="checkbox"
+            checked={snapshot.vibe}
+            onChange={(e) => send('set-vibe', { enabled: e.target.checked })}
+          />
+          😎 Vibe mode — auto-approve proven gates (acts on the current gate immediately)
+        </label>
         <div className="actions-row">
           <button
             className="btn btn-primary"
@@ -500,7 +612,9 @@ function PlanCard({ snapshot }: { snapshot: TddSnapshot }): React.JSX.Element {
         ))}
       </ol>
       <p className="muted">
-        Each step becomes one failing test you approve before any implementation is written.
+        {snapshot.kind === 'refactor'
+          ? 'Each step is one bite-size, behavior-preserving change — the whole suite is re-run after every step to prove nothing broke.'
+          : 'Each step becomes one failing test you approve before any implementation is written.'}
       </p>
       {snapshot.uiShots.available && snapshot.uiShots.checked && (
         snapshot.uiShots.checked.ok ? (
@@ -518,7 +632,7 @@ function PlanCard({ snapshot }: { snapshot: TddSnapshot }): React.JSX.Element {
       )}
       <FeedbackActions
         busy={snapshot.busy}
-        approveLabel={`Approve plan (${plan.steps.length} tests)`}
+        approveLabel={`Approve plan (${plan.steps.length} ${snapshot.kind === 'refactor' ? 'steps' : 'tests'})`}
         reviseLabel="Request changes"
         onApprove={() => send('approve-plan')}
         onRevise={(feedback) => send('reject-plan', { feedback })}
@@ -722,7 +836,11 @@ function RefactorReviewCard({
     <div className="card">
       <div className="card-heading">
         <PhaseBadge tone="purple">REFACTOR</PhaseBadge>
-        <h3>Review the refactor</h3>
+        <h3>
+          {snapshot.kind === 'refactor'
+            ? `Step ${snapshot.currentIndex + 1}/${snapshot.cycles.length}: ${cyc.step.title}`
+            : 'Review the refactor'}
+        </h3>
       </div>
       {cyc.refactorNotes && <p className="muted">{cyc.refactorNotes}</p>}
       {cyc.refactorRun && (
@@ -749,12 +867,25 @@ function RefactorReviewCard({
       <DiffSet changes={cyc.refactorChanges ?? []} height="300px" />
       <FeedbackActions
         busy={false}
-        approveLabel="Approve refactor → next test"
+        approveLabel={
+          snapshot.kind === 'refactor' ? 'Approve step → next step' : 'Approve refactor → next test'
+        }
         reviseLabel="Request changes"
         onApprove={() => send('approve-refactor')}
         onRevise={(feedback) => send('revise-refactor', { feedback })}
         approveDisabled={!green}
         approveDisabledReason="The suite is not green — a refactor must never change behavior."
+        extra={
+          snapshot.kind === 'refactor' ? (
+            <button
+              className="btn btn-ghost"
+              title="Undo this step's changes and move on — the codebase returns to the last proven-green state"
+              onClick={() => send('skip-step')}
+            >
+              Skip &amp; undo this step
+            </button>
+          ) : undefined
+        }
       />
     </div>
   )
@@ -765,11 +896,11 @@ function CompleteCard({ snapshot }: { snapshot: TddSnapshot }): React.JSX.Elemen
   const skipped = snapshot.cycles.filter((c) => c.status === 'skipped').length
   return (
     <div className="card card-complete">
-      <h3>🎉 Feature complete</h3>
+      <h3>{snapshot.kind === 'refactor' ? '🎉 Refactor complete' : '🎉 Feature complete'}</h3>
       <p>
-        {done} of {snapshot.cycles.length} behaviors implemented test-first
-        {skipped > 0 ? ` (${skipped} skipped)` : ''}. Every red and every green was proven by tdex and
-        approved by you.
+        {snapshot.kind === 'refactor'
+          ? `${done} of ${snapshot.cycles.length} bite-size steps applied${skipped > 0 ? ` (${skipped} skipped & undone)` : ''}. The full suite was proven green after every one.`
+          : `${done} of ${snapshot.cycles.length} behaviors implemented test-first${skipped > 0 ? ` (${skipped} skipped)` : ''}. Every red and every green was proven by tdex and approved by you.`}
       </p>
       <button className="btn btn-primary" onClick={() => useStore.getState().clearSession()}>
         Start another feature

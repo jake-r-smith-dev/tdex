@@ -16,19 +16,9 @@ export function buildPlanPrompt(opts: {
   const revision = opts.feedback
     ? `\nThe user reviewed your previous plan and requested changes:\n<feedback>\n${opts.feedback}\n</feedback>\nProduce a revised plan that addresses the feedback.\n`
     : ''
-  const devServer = opts.wantDevServer
-    ? `
-The user enabled before/after UI screenshots, so tdex needs to render this app in a browser. While exploring, work out how the project serves its UI during development (package.json scripts, README, framework config) and report it in the "devServer" JSON field: "command" is the shell command tdex should run from the project root to start the dev server (e.g. "npm run dev"); "url" is the local URL it serves once ready (e.g. "http://localhost:5173"). tdex starts the command itself and reads the ACTUAL serving URL from its output — other apps may occupy the default port, so the command matters more than the url. Do not start the server yourself. If the project has no browser-viewable UI, use "devServer": null.
-
-For each step whose change will be visible in the browser, also add a "preview" field to that step: "path" is the route where the change shows up (e.g. "/settings"), "selector" is a CSS selector for the element to focus the screenshot on (e.g. "#todo-list"). tdex navigates there, scrolls the element into view and crops the capture to it. Omit "preview" (or either field) when unsure — tdex falls back to a full-page capture of the root URL.
-`
-    : ''
-  const devServerField = opts.wantDevServer
-    ? ', "devServer": {"command": "<dev server command>", "url": "<local URL>"}'
-    : ''
-  const previewField = opts.wantDevServer
-    ? ', "preview": {"path": "<route, optional>", "selector": "<CSS selector, optional>"}'
-    : ''
+  const devServer = devServerSection(opts.wantDevServer)
+  const devServerField = devServerJsonField(opts.wantDevServer)
+  const previewField = previewJsonField(opts.wantDevServer)
   return `You are the planning agent inside tdex, a strictly test-driven development IDE. The user wants this feature:
 
 <feature>
@@ -45,6 +35,78 @@ Rules:
 ${devServer}
 Respond with ONLY this JSON object (no prose before or after, no code fences):
 {"summary": "<markdown overview of the approach: what will be built, key design decisions, files likely touched. 3-10 sentences>", "steps": [{"id": "step-1", "title": "<the behavior, e.g. 'parses an empty list to []'>", "testName": "<suggested test name>", "rationale": "<one sentence: why this step, in this order>"${previewField}}]${devServerField}}`
+}
+
+function devServerSection(want?: boolean): string {
+  return want
+    ? `
+The user enabled before/after UI screenshots, so tdex needs to render this app in a browser. While exploring, work out how the project serves its UI during development (package.json scripts, README, framework config) and report it in the "devServer" JSON field: "command" is the shell command tdex should run from the project root to start the dev server (e.g. "npm run dev"); "url" is the local URL it serves once ready (e.g. "http://localhost:5173"). tdex starts the command itself and reads the ACTUAL serving URL from its output — other apps may occupy the default port, so the command matters more than the url. Do not start the server yourself. If the project has no browser-viewable UI, use "devServer": null.
+
+For each step whose change will be visible in the browser, also add a "preview" field to that step: "path" is the route where the change shows up (e.g. "/settings"), "selector" is a CSS selector for the element to focus the screenshot on (e.g. "#todo-list"). tdex navigates there, scrolls the element into view and crops the capture to it. Omit "preview" (or either field) when unsure — tdex falls back to a full-page capture of the root URL.
+`
+    : ''
+}
+
+function devServerJsonField(want?: boolean): string {
+  return want ? ', "devServer": {"command": "<dev server command>", "url": "<local URL>"}' : ''
+}
+
+function previewJsonField(want?: boolean): string {
+  return want
+    ? ', "preview": {"path": "<route, optional>", "selector": "<CSS selector, optional>"}'
+    : ''
+}
+
+export function buildRefactorPlanPrompt(opts: {
+  request: string
+  feedback?: string
+  /** Ask the agent how to launch the project's dev server (UI screenshots are on). */
+  wantDevServer?: boolean
+}): string {
+  const revision = opts.feedback
+    ? `\nThe user reviewed your previous plan and requested changes:\n<feedback>\n${opts.feedback}\n</feedback>\nProduce a revised plan that addresses the feedback.\n`
+    : ''
+  return `You are the planning agent inside tdex, a strictly test-driven development IDE. The user wants a REFACTOR — no new behavior:
+
+<request>
+${opts.request}
+</request>
+${revision}
+Explore the project first, then produce a refactor plan: an ordered list of bite-size, behavior-preserving changes. tdex applies one step at a time and re-runs the WHOLE existing test suite after each — the suite is the safety net, so it must stay green after every single step.
+
+Rules:
+- Each step must be bite-size: small enough to review in one sitting and safe to apply on its own.
+- Order steps so the codebase is consistent and the suite is green after each one.
+- Behavior must not change at any point. Renames, extractions, dedupe, dead-code removal, simplification — yes; features and bug fixes — no.
+- Prefer 2-8 steps. Split anything that touches many files into several steps.
+- Do NOT write any code or modify any files in this phase.
+${devServerSection(opts.wantDevServer)}
+Respond with ONLY this JSON object (no prose before or after, no code fences):
+{"summary": "<markdown overview: what gets cleaner, the riskier spots, files touched. 3-10 sentences>", "steps": [{"id": "step-1", "title": "<the change, e.g. 'extract date helpers into utils/dates.ts'>", "rationale": "<one sentence: why this step, in this order>"${previewJsonField(opts.wantDevServer)}}]${devServerJsonField(opts.wantDevServer)}}`
+}
+
+export function buildRefactorStepPrompt(opts: {
+  step: PlanStep
+  index: number
+  total: number
+  feedback?: string
+}): string {
+  const revision = opts.feedback
+    ? `\nThe user reviewed your previous attempt at this step and requested changes:\n<feedback>\n${opts.feedback}\n</feedback>\nRevise accordingly.\n`
+    : ''
+  return `REFACTOR session — step ${opts.index + 1} of ${opts.total}: "${opts.step.title}"
+Rationale: ${opts.step.rationale}
+${revision}
+Apply exactly this ONE bite-size refactor step now.
+
+Hard rules:
+- Behavior must NOT change. Do not add features, fix bugs, or alter what any test asserts.
+- Keep the change small and focused on this step — resist improving unrelated code you happen to see.
+- You may move or rename test code together with the code it tests, but every assertion stays identical.
+- Every test must remain green. tdex runs the full suite afterwards and shows the user the proof.
+
+When done, respond with ONLY this JSON (no prose, no fences):
+{"notes": "<one sentence: what this step changed>"}`
 }
 
 export function buildDevServerDebugPrompt(error: string): string {

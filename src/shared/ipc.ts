@@ -5,6 +5,7 @@ import type {
   HarnessInfo,
   ProjectInfo,
   RunnerId,
+  SessionKind,
   TddSnapshot,
   TreeNode
 } from './types'
@@ -35,6 +36,8 @@ export const IPC = {
 export type TddCommand =
   | 'set-model-config'
   | 'set-ui-shots'
+  | 'set-parallel'
+  | 'set-vibe'
   | 'accept-baseline'
   | 'retry-baseline'
   | 'approve-plan'
@@ -57,12 +60,14 @@ export interface TddCommandPayload {
   /** For set-model-config: empty string = back to the CLI default. */
   model?: string
   effort?: string
-  /** For set-ui-shots: turn screenshot capture on/off for this session. */
+  /** For set-ui-shots / set-parallel / set-vibe: turn the feature on/off for this session. */
   enabled?: boolean
 }
 
 export interface StartFeaturePayload {
   feature: string
+  /** 'feature' (default) or 'refactor' — see SessionKind. */
+  kind?: SessionKind
   harnessId: HarnessId
   runnerId: RunnerId
   /** Model override passed to the harness CLI; omitted = harness default. */
@@ -75,6 +80,23 @@ export interface StartFeaturePayload {
    * runs and manages the server process itself.
    */
   uiShots?: boolean
+  /**
+   * Parallel look-ahead mode (off by default): write and prove the next
+   * step's failing test in the background while the user reviews the current
+   * step, so review gates appear without waiting.
+   */
+  parallel?: boolean
+  /**
+   * Vibe mode (off by default): auto-approve every gate whose proof passed,
+   * pausing only when tdex cannot prove the step or judgment is required.
+   */
+  vibe?: boolean
+  /**
+   * Skip ONLY the plan-review gate (off by default): the plan is auto-approved
+   * and the first RED starts immediately; every later gate still waits.
+   * Redundant when vibe is on.
+   */
+  skipPlanReview?: boolean
 }
 
 export interface TermCreated {

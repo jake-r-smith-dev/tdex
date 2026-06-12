@@ -6,6 +6,13 @@
 export type HarnessId = 'claude' | 'codex' | 'copilot' | 'cursor'
 export type RunnerId = 'vitest' | 'jest'
 
+/**
+ * 'feature' = classic red/green/refactor TDD on new behavior.
+ * 'refactor' = bite-size behavior-preserving steps; no new tests — the
+ * existing suite is the safety net and must stay green after every step.
+ */
+export type SessionKind = 'feature' | 'refactor'
+
 /** The TDD state machine phases. */
 export type TddPhase =
   | 'idle'
@@ -165,6 +172,7 @@ export interface TddSnapshot {
   phase: TddPhase
   busy: boolean
   busyMessage?: string
+  kind: SessionKind
   featureRequest: string
   harnessId: HarnessId | null
   harnessLabel?: string
@@ -179,6 +187,20 @@ export interface TddSnapshot {
   currentIndex: number
   error?: string
   activity: ActivityEntry[]
+  /**
+   * Vibe mode: auto-approve every gate whose proof passed (plan, valid red,
+   * fully green, green refactor), pausing only when human judgment is needed.
+   * The proofs themselves are never skipped.
+   */
+  vibe: boolean
+  /**
+   * Parallel look-ahead: while the user reviews a step, the next failing test
+   * is written and proven in the background, ready to adopt on advance.
+   */
+  parallel: {
+    enabled: boolean
+    lookAhead?: { index: number; status: 'running' | 'ready' | 'failed'; title: string }
+  }
   /** UI screenshot capture: configured for this session, and still turned on? */
   uiShots: {
     available: boolean

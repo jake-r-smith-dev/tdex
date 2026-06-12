@@ -5,6 +5,7 @@ import type {
   FileChange,
   HarnessId,
   RunnerId,
+  SessionKind,
   TddPhase,
   TddSnapshot,
   TestRunResult
@@ -19,7 +20,9 @@ import {
   buildPlanPrompt,
   buildRedPrompt,
   buildRefactorFixPrompt,
+  buildRefactorPlanPrompt,
   buildRefactorPrompt,
+  buildRefactorStepPrompt,
   buildStrictJsonRetryPrompt,
   excerpt
 } from '../harness/prompts'
@@ -47,6 +50,8 @@ export interface WorkspaceLike {
   snapshot(): Promise<void>
   diff(): Promise<FileChange[]>
   readFile(relPath: string): Promise<string | null>
+  /** Undo detected changes (delete created files, restore before-contents). */
+  revert?(changes: FileChange[]): Promise<void>
 }
 
 export interface ShotterLike {
@@ -65,6 +70,22 @@ interface RedMeta {
   testFile?: string
   testName?: string
   notes?: string
+}
+
+/** A background RED phase for an upcoming step (parallel look-ahead mode). */
+interface LookAhead {
+  index: number
+  status: 'running' | 'ready' | 'failed'
+  task: Promise<void>
+  result?: {
+    testFile: string
+    testName: string
+    redNotes?: string
+    testCode?: string
+    changes: FileChange[]
+    redRun: TestRunResult
+  }
+  error?: string
 }
 
 interface NotesMeta {
@@ -97,14 +118,29 @@ export class TddOrchestrator {
   private uiShotsOffReason?: string
   /** Plan-stage dev-server + capture verification result, shown on the plan card. */
   private uiShotsCheck?: { ok: boolean; url?: string; error?: string }
+  /** Parallel look-ahead mode: write the next failing test while the user reviews. */
+  private parallelEnabled: boolean
+  private lookAhead?: LookAhead
+  /** Vibe mode: auto-approve proven gates; pause only where judgment is needed. */
+  private vibeEnabled: boolean
+  /** Skip ONLY the plan-review gate: auto-approve the plan, keep every later gate. */
+  private readonly skipPlanReview: boolean
+  /** What this session is: feature TDD, or bite-size behavior-preserving refactoring. */
+  private readonly kind: SessionKind
 
   constructor(
     private readonly harness: HarnessLike,
     private readonly runner: RunnerLike,
     private readonly workspace: WorkspaceLike,
     private readonly emit: (snap: TddSnapshot) => void,
-    private readonly shotter: ShotterLike | null = null
-  ) {}
+    private readonly shotter: ShotterLike | null = null,
+    opts: { parallel?: boolean; vibe?: boolean; kind?: SessionKind; skipPlanReview?: boolean } = {}
+  ) {
+    this.parallelEnabled = opts.parallel === true
+    this.vibeEnabled = opts.vibe === true
+    this.kind = opts.kind ?? 'feature'
+    this.skipPlanReview = opts.skipPlanReview === true
+  }
 
   /* ---------------- public commands (wired to IPC) ---------------- */
 
@@ -144,7 +180,8 @@ export class TddOrchestrator {
     this.ensurePhase('plan-review')
     await this.withLock(async () => {
       this.note('Plan approved by user.')
-      await this.beginRed()
+      if (this.kind === 'refactor') await this.beginRefactorStep()
+      else await this.beginRed()
     })
   }
 
@@ -189,14 +226,24 @@ export class TddOrchestrator {
       this.note('Re-running the failing-test proof at the user’s request.')
       await this.verifyRed(cyc)
       this.setPhase('red-review')
+      await this.autoAdvanceGate()
     })
   }
 
   async skipStep(): Promise<void> {
-    this.ensurePhase('red-review', 'green-review', 'refactor-decision')
+    if (this.kind === 'refactor') this.ensurePhase('refactor-review')
+    else this.ensurePhase('red-review', 'green-review', 'refactor-decision')
     await this.withLock(async () => {
-      this.currentCycle().status = 'skipped'
-      this.note(`Step ${this.currentIndex + 1} skipped by user.`)
+      const cyc = this.currentCycle()
+      // In a refactor session, skipping a step means undoing its bite: revert
+      // the changes so the codebase returns to the last proven-green state.
+      if (this.kind === 'refactor' && cyc.refactorChanges?.length) {
+        await this.workspace.revert?.(cyc.refactorChanges)
+        this.note(`Step ${this.currentIndex + 1} skipped — its changes were reverted.`)
+      } else {
+        this.note(`Step ${this.currentIndex + 1} skipped by user.`)
+      }
+      cyc.status = 'skipped'
       await this.advance()
     })
   }
@@ -217,6 +264,9 @@ export class TddOrchestrator {
   async reviseGreen(feedback: string): Promise<void> {
     this.ensurePhase('green-review')
     await this.withLock(async () => {
+      // The revision will change the implementation the look-ahead test was
+      // proven against (and needs the harness) — set the look-ahead aside.
+      await this.cancelLookAhead('the implementation is being revised')
       await this.beginGreen(feedback || 'The user rejected this implementation. Improve it.')
     })
   }
@@ -228,6 +278,9 @@ export class TddOrchestrator {
         this.note('User chose to continue without refactoring.')
         await this.advance()
       } else {
+        // Refactoring runs the full suite, which must not see a deliberately
+        // failing look-ahead test — set it aside and rewrite it afterwards.
+        await this.cancelLookAhead('a refactor is starting')
         await this.beginRefactor(notes)
       }
     })
@@ -249,7 +302,10 @@ export class TddOrchestrator {
   async reviseRefactor(feedback: string): Promise<void> {
     this.ensurePhase('refactor-review')
     await this.withLock(async () => {
-      await this.beginRefactor(undefined, feedback || 'The user rejected this refactor. Revise it.')
+      await this.cancelLookAhead('the refactor is being revised')
+      const fb = feedback || 'The user rejected this refactor. Revise it.'
+      if (this.kind === 'refactor') await this.beginRefactorStep(fb)
+      else await this.beginRefactor(undefined, fb)
     })
   }
 
@@ -266,6 +322,46 @@ export class TddOrchestrator {
     )
   }
 
+  /**
+   * Turn vibe mode on/off. Enabling it while parked at a review gate acts on
+   * that gate immediately (if its proof allows).
+   */
+  async setVibe(enabled: boolean): Promise<void> {
+    if (this.vibeEnabled === enabled) return
+    this.vibeEnabled = enabled
+    this.note(
+      enabled
+        ? 'Vibe mode on — tdex auto-approves every gate it has proven, pausing only when it needs you.'
+        : 'Vibe mode off — every gate waits for your review again.'
+    )
+    this.emitSnapshot()
+    if (enabled && !this.locked && !BUSY_PHASES.includes(this.phase)) {
+      await this.withLock(() => this.autoAdvanceGate())
+    }
+  }
+
+  /** Turn parallel look-ahead on/off for the rest of the session. */
+  async setParallel(enabled: boolean): Promise<void> {
+    if (this.parallelEnabled === enabled) return
+    this.parallelEnabled = enabled
+    this.note(
+      enabled
+        ? 'Parallel look-ahead enabled — tdex will write the next failing test while you review.'
+        : 'Parallel look-ahead disabled.'
+    )
+    if (!enabled) {
+      await this.cancelLookAhead('parallel mode was turned off')
+    } else if (['green-review', 'refactor-decision', 'refactor-review'].includes(this.phase)) {
+      this.maybeStartLookAhead()
+    }
+    this.emitSnapshot()
+  }
+
+  /** Test hook & graceful-shutdown aid: resolves when no look-ahead is in flight. */
+  whenLookAheadSettled(): Promise<void> {
+    return this.lookAhead?.task ?? Promise.resolve()
+  }
+
   /** Turn UI screenshot capture on/off for the rest of the session. Safe at any time. */
   setUiShots(enabled: boolean): void {
     this.uiShotsEnabled = enabled
@@ -278,6 +374,9 @@ export class TddOrchestrator {
   }
 
   abort(): void {
+    // The look-ahead task (if any) dies with the harness/runner aborts below;
+    // like the rest of an aborted session, its partial changes stay on disk.
+    this.lookAhead = undefined
     this.harness.abort()
     this.runner.abort()
     this.locked = false
@@ -300,6 +399,7 @@ export class TddOrchestrator {
       phase: this.phase,
       busy: BUSY_PHASES.includes(this.phase),
       busyMessage: this.busyMessage,
+      kind: this.kind,
       featureRequest: this.featureRequest,
       harnessId: this.harness.id as HarnessId,
       harnessLabel: this.harness.label,
@@ -312,6 +412,17 @@ export class TddOrchestrator {
       currentIndex: this.currentIndex,
       error: this.errorMessage,
       activity: [...this.activity],
+      vibe: this.vibeEnabled,
+      parallel: {
+        enabled: this.parallelEnabled,
+        lookAhead: this.lookAhead
+          ? {
+              index: this.lookAhead.index,
+              status: this.lookAhead.status,
+              title: this.cycles[this.lookAhead.index]?.step.title ?? ''
+            }
+          : undefined
+      },
       uiShots: {
         available: this.shotter !== null,
         enabled: this.uiShotsEnabled,
@@ -341,6 +452,7 @@ export class TddOrchestrator {
       } else {
         this.note('The existing suite is RED. Fix it and re-check, or proceed tolerating these failures.')
         this.setPhase('baseline-review')
+        await this.autoAdvanceGate() // vibe: only notes the pause — never auto-accepts
       }
     } catch (e) {
       this.fail(e)
@@ -348,14 +460,21 @@ export class TddOrchestrator {
   }
 
   private async runPlanning(feedback?: string): Promise<void> {
-    this.setPhase('planning', `${this.harness.label} is drafting a TDD plan…`)
+    const wantDevServer = this.shotter !== null && this.uiShotsEnabled
+    this.setPhase(
+      'planning',
+      `${this.harness.label} is drafting a ${this.kind === 'refactor' ? 'bite-size refactor' : 'TDD'} plan…`
+    )
     try {
-      const prompt = buildPlanPrompt({
-        feature: this.featureRequest,
-        runner: this.runner.id,
-        feedback,
-        wantDevServer: this.shotter !== null && this.uiShotsEnabled
-      })
+      const prompt =
+        this.kind === 'refactor'
+          ? buildRefactorPlanPrompt({ request: this.featureRequest, feedback, wantDevServer })
+          : buildPlanPrompt({
+              feature: this.featureRequest,
+              runner: this.runner.id,
+              feedback,
+              wantDevServer
+            })
       const plan = await this.askForJson<FeaturePlan>(prompt, {
         readOnly: true,
         freshSession: !feedback
@@ -375,6 +494,13 @@ export class TddOrchestrator {
       this.currentIndex = 0
       await this.adoptDevServer(plan)
       this.setPhase('plan-review')
+      if (this.skipPlanReview && !this.vibeEnabled) {
+        this.note('Plan review skipped (session option) — straight into the first step.')
+        if (this.kind === 'refactor') await this.beginRefactorStep()
+        else await this.beginRed()
+        return
+      }
+      await this.autoAdvanceGate()
     } catch (e) {
       this.fail(e)
     }
@@ -416,6 +542,7 @@ export class TddOrchestrator {
 
       await this.verifyRed(cyc)
       this.setPhase('red-review')
+      await this.autoAdvanceGate()
     } catch (e) {
       this.fail(e)
     }
@@ -489,6 +616,9 @@ export class TddOrchestrator {
       cyc.implementationChanges = await this.workspace.diff()
       await this.applyUiShots(cyc, 'greenShots', beforeShot, cyc.implementationChanges)
       this.setPhase('green-review')
+      await this.autoAdvanceGate()
+      // Look-ahead only pays off while a human reviews — start it if we parked.
+      if (this.phase === 'green-review') this.maybeStartLookAhead()
     } catch (e) {
       this.fail(e)
     }
@@ -506,24 +636,56 @@ export class TddOrchestrator {
         : await this.captureShot('before', cyc.step.preview)
       const res = await this.harness.run(buildRefactorPrompt({ notes, feedback }))
       cyc.refactorNotes = extractJson<NotesMeta>(res.text)?.notes ?? cyc.refactorNotes
-
-      this.setPhase('verifying-refactor', 'Running the full suite to prove behavior is unchanged…')
-      cyc.refactorRun = await this.runner.runTests({})
-
-      if (!this.suiteIsAcceptable(cyc.refactorRun)) {
-        this.setPhase('refactoring', 'Refactor broke the suite — asking the harness to fix it…')
-        const fix = await this.harness.run(buildRefactorFixPrompt(excerpt(failureText(cyc.refactorRun))))
-        cyc.refactorNotes = extractJson<NotesMeta>(fix.text)?.notes ?? cyc.refactorNotes
-        this.setPhase('verifying-refactor', 'Re-running the full suite…')
-        cyc.refactorRun = await this.runner.runTests({})
-        this.suiteIsAcceptable(cyc.refactorRun)
-      }
-
+      await this.verifyRefactorSuite(cyc)
       cyc.refactorChanges = await this.workspace.diff()
       await this.applyUiShots(cyc, 'refactorShots', beforeShot, cyc.refactorChanges)
       this.setPhase('refactor-review')
+      await this.autoAdvanceGate()
+      if (this.phase === 'refactor-review') this.maybeStartLookAhead()
     } catch (e) {
       this.fail(e)
+    }
+  }
+
+  /**
+   * One bite of a refactor-only session: apply exactly one planned step, then
+   * prove the whole suite is still green. The suite is the safety net — no
+   * red phase exists in this session kind.
+   */
+  private async beginRefactorStep(feedback?: string): Promise<void> {
+    const cyc = this.currentCycle()
+    const i = this.currentIndex
+    this.setPhase('refactoring', `Refactor step ${i + 1}/${this.cycles.length}: ${cyc.step.title}`)
+    try {
+      if (!feedback) await this.workspace.snapshot()
+      const beforeShot: ShotAttempt = feedback
+        ? { url: cyc.refactorShots?.before }
+        : await this.captureShot('before', cyc.step.preview)
+      const res = await this.harness.run(
+        buildRefactorStepPrompt({ step: cyc.step, index: i, total: this.cycles.length, feedback })
+      )
+      cyc.refactorNotes = extractJson<NotesMeta>(res.text)?.notes ?? cyc.refactorNotes
+      await this.verifyRefactorSuite(cyc)
+      cyc.refactorChanges = await this.workspace.diff()
+      await this.applyUiShots(cyc, 'refactorShots', beforeShot, cyc.refactorChanges)
+      this.setPhase('refactor-review')
+      await this.autoAdvanceGate()
+    } catch (e) {
+      this.fail(e)
+    }
+  }
+
+  /** Full-suite proof that behavior is unchanged, with one auto-fix round. */
+  private async verifyRefactorSuite(cyc: CycleRecord): Promise<void> {
+    this.setPhase('verifying-refactor', 'Running the full suite to prove behavior is unchanged…')
+    cyc.refactorRun = await this.runner.runTests({})
+    if (!this.suiteIsAcceptable(cyc.refactorRun)) {
+      this.setPhase('refactoring', 'Refactor broke the suite — asking the harness to fix it…')
+      const fix = await this.harness.run(buildRefactorFixPrompt(excerpt(failureText(cyc.refactorRun))))
+      cyc.refactorNotes = extractJson<NotesMeta>(fix.text)?.notes ?? cyc.refactorNotes
+      this.setPhase('verifying-refactor', 'Re-running the full suite…')
+      cyc.refactorRun = await this.runner.runTests({})
+      this.suiteIsAcceptable(cyc.refactorRun)
     }
   }
 
@@ -531,9 +693,209 @@ export class TddOrchestrator {
     this.currentIndex++
     if (this.currentIndex >= this.cycles.length) {
       this.setPhase('complete')
-    } else {
-      await this.beginRed()
+      return
     }
+    if (this.kind === 'refactor') {
+      await this.beginRefactorStep()
+      return
+    }
+    const la = this.lookAhead
+    if (la && la.index === this.currentIndex) {
+      this.lookAhead = undefined
+      if (la.status === 'running') {
+        this.setPhase('writing-test', 'Finishing the look-ahead test for this step…')
+        await la.task.catch(() => {})
+      }
+      if (la.status === 'ready' && la.result) {
+        const cyc = this.currentCycle()
+        cyc.testFile = la.result.testFile
+        cyc.testName = la.result.testName
+        cyc.redNotes = la.result.redNotes
+        cyc.testCode = la.result.testCode
+        cyc.testChanges = la.result.changes
+        cyc.redRun = la.result.redRun
+        this.note('Adopted the failing test written in the background while you reviewed.')
+        this.setPhase('red-review')
+        await this.autoAdvanceGate()
+        return
+      }
+      this.note(`Look-ahead didn’t pan out (${la.error ?? 'cancelled'}) — writing the test normally.`)
+    } else if (la) {
+      await this.cancelLookAhead('the step order changed')
+    }
+    await this.beginRed()
+  }
+
+  /* ---------------- vibe mode (auto-approve proven gates) ---------------- */
+
+  /**
+   * Act on the review gate we just entered, exactly as the user's approval
+   * would — but ONLY when the gate's proof passed. Anything unproven (or a
+   * judgment call like a red baseline) pauses here for the human. The proofs
+   * themselves are never skipped: vibe mode removes waiting, not verification.
+   */
+  private async autoAdvanceGate(): Promise<void> {
+    if (!this.vibeEnabled) return
+    switch (this.phase) {
+      case 'plan-review':
+        this.note('Vibe: plan auto-approved.')
+        if (this.kind === 'refactor') await this.beginRefactorStep()
+        else await this.beginRed()
+        return
+      case 'red-review': {
+        const cyc = this.currentCycle()
+        const validRed = cyc.redRun ? !cyc.redRun.passed && !cyc.redRun.noTests : false
+        if (!validRed) {
+          this.note('Vibe paused: the RED proof is not valid — this needs your call.')
+          return
+        }
+        cyc.status = 'red'
+        this.note('Vibe: failing test auto-approved — implementing.')
+        await this.beginGreen()
+        return
+      }
+      case 'green-review': {
+        const cyc = this.currentCycle()
+        const suiteOk =
+          !cyc.suiteRun || cyc.suiteRun.passed || cyc.suiteRun.toleratedByBaseline === true
+        if (!cyc.greenRun?.passed || !suiteOk) {
+          this.note('Vibe paused: tdex could not prove a fully green run — this needs your call.')
+          return
+        }
+        cyc.status = 'green'
+        this.note('Vibe: implementation auto-approved — continuing without refactor.')
+        await this.advance()
+        return
+      }
+      case 'refactor-decision':
+        // Only reachable when vibe is switched on mid-gate.
+        this.note('Vibe: continuing without refactor.')
+        await this.advance()
+        return
+      case 'refactor-review': {
+        const cyc = this.currentCycle()
+        const ok = cyc.refactorRun?.passed === true || cyc.refactorRun?.toleratedByBaseline === true
+        if (!ok) {
+          this.note('Vibe paused: the refactor left the suite red — this needs your call.')
+          return
+        }
+        cyc.status = 'refactored'
+        this.note('Vibe: refactor auto-approved.')
+        await this.advance()
+        return
+      }
+      case 'baseline-review':
+        // Tolerating pre-existing failures changes what "green" means for the
+        // whole feature — never a machine's call.
+        this.note('Vibe paused: the existing suite is red — tdex never auto-accepts a red baseline.')
+        return
+      default:
+        return
+    }
+  }
+
+  /* ---------------- parallel look-ahead ---------------- */
+
+  /**
+   * In parallel mode, start writing (and proving) the NEXT step's failing
+   * test in the background while the user reviews the current step. Runs
+   * outside the command lock and never touches the phase — gates stay
+   * interactive; results surface via the snapshot and on advance().
+   */
+  private maybeStartLookAhead(): void {
+    // Look-ahead writes the NEXT step's test — only meaningful in feature
+    // sessions; refactor steps all mutate implementation and cannot overlap.
+    if (!this.parallelEnabled || this.kind !== 'feature') return
+    const index = this.currentIndex + 1
+    if (index >= this.cycles.length) return
+    if (this.lookAhead && this.lookAhead.index === index && this.lookAhead.status !== 'failed') return
+    const la: LookAhead = { index, status: 'running', task: Promise.resolve() }
+    la.task = this.runLookAhead(la)
+    this.lookAhead = la
+    this.emitSnapshot()
+  }
+
+  private async runLookAhead(la: LookAhead): Promise<void> {
+    const cyc = this.cycles[la.index]
+    try {
+      this.note(
+        `Look-ahead: writing the failing test for step ${la.index + 1} (“${cyc.step.title}”) in the background…`
+      )
+      await this.workspace.snapshot()
+      const res = await this.harness.run(
+        buildRedPrompt({
+          step: cyc.step,
+          index: la.index,
+          total: this.cycles.length,
+          runner: this.runner.id
+        })
+      )
+      const meta = extractJson<RedMeta>(res.text)
+      const changes = await this.workspace.diff()
+      const testFile = normalizeRel(meta?.testFile) ?? guessTestFile(changes)
+      if (!testFile) throw new Error('no test file was produced')
+      const testName = meta?.testName ?? cyc.step.testName
+
+      let redRun = await this.runner.runTests({ file: testFile, testName })
+      if (redRun.noTests && testName) {
+        redRun = await this.runner.runTests({ file: testFile })
+      }
+      if (redRun.passed || redRun.noTests) {
+        throw new Error(
+          redRun.noTests ? 'the runner matched no tests' : 'the test already passes — invalid RED'
+        )
+      }
+      la.result = {
+        testFile,
+        testName,
+        redNotes: meta?.notes,
+        testCode: (await this.workspace.readFile(testFile)) ?? undefined,
+        changes,
+        redRun
+      }
+      la.status = 'ready'
+      this.note(
+        `Look-ahead: step ${la.index + 1}'s failing test is ready — finish the current step to review it.`
+      )
+    } catch (e) {
+      la.status = 'failed'
+      la.error = e instanceof Error ? e.message : String(e)
+      try {
+        // Leave no half-written test behind: revert whatever this attempt did.
+        const partial = la.result?.changes ?? (await this.workspace.diff())
+        if (partial.length > 0) await this.workspace.revert?.(partial)
+      } catch {
+        /* best effort */
+      }
+      this.note(
+        `Look-ahead for step ${la.index + 1} didn’t pan out (${la.error}) — the test will be written normally when you get there.`
+      )
+    } finally {
+      this.emitSnapshot()
+    }
+  }
+
+  /**
+   * Abort a running look-ahead (or set aside a finished one) and revert its
+   * file changes, so the working tree only ever contains the current step's
+   * work when the harness or test runner acts on it.
+   */
+  private async cancelLookAhead(reason: string): Promise<void> {
+    const la = this.lookAhead
+    if (!la) return
+    this.lookAhead = undefined
+    if (la.status === 'running') {
+      this.harness.abort()
+      this.runner.abort()
+    }
+    await la.task.catch(() => {})
+    if (la.status === 'ready' && la.result) {
+      await this.workspace.revert?.(la.result.changes)
+      this.note(
+        `Look-ahead test for step ${la.index + 1} was set aside (${reason}) — it will be rewritten when you reach that step.`
+      )
+    }
+    this.emitSnapshot()
   }
 
   /* ---------------- helpers ---------------- */

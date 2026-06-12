@@ -91,7 +91,11 @@ const PLAN_JSON = JSON.stringify({
 const RED_JSON = JSON.stringify({ testFile: 'src/todo.test.ts', testName: 'adds a todo', notes: 'asserts add' })
 const GREEN_JSON = JSON.stringify({ notes: 'implemented add' })
 
-function make(replies: string[], results: TestRunResult[]): {
+function make(
+  replies: string[],
+  results: TestRunResult[],
+  opts: { parallel?: boolean; vibe?: boolean; kind?: 'feature' | 'refactor'; skipPlanReview?: boolean } = {}
+): {
   orch: TddOrchestrator
   harness: FakeHarness
   runner: FakeRunner
@@ -104,10 +108,17 @@ function make(replies: string[], results: TestRunResult[]): {
   const ws = new FakeWorkspace()
   const phases: string[] = []
   let lastSnap: TddSnapshot | undefined
-  const orch = new TddOrchestrator(harness, runner, ws, (s) => {
-    lastSnap = s
-    if (phases[phases.length - 1] !== s.phase) phases.push(s.phase)
-  })
+  const orch = new TddOrchestrator(
+    harness,
+    runner,
+    ws,
+    (s) => {
+      lastSnap = s
+      if (phases[phases.length - 1] !== s.phase) phases.push(s.phase)
+    },
+    null,
+    opts
+  )
   return { orch, harness, runner, ws, phases, last: () => lastSnap! }
 }
 
@@ -128,6 +139,21 @@ describe('TddOrchestrator', () => {
       const { orch, last } = make([PLAN_JSON], [noTests])
       await orch.startFeature('first feature ever')
       expect(last().phase).toBe('plan-review')
+    })
+
+    it('skipPlanReview: auto-approves the plan and goes straight into the first RED', async () => {
+      const { orch, phases, last } = make([PLAN_JSON, RED_JSON], [BASELINE_OK, FAIL], {
+        skipPlanReview: true
+      })
+      await orch.startFeature('todo list')
+      // The plan gate appears but never waits — the next phase is writing the test.
+      expect(phases).toContain('plan-review')
+      expect(phases[phases.indexOf('plan-review') + 1]).toBe('writing-test')
+      expect(last().phase).toBe('red-review')
+      // Later gates still wait: red-review is parked for the user.
+      expect(last().busy).toBe(false)
+      const notes = last().activity.map((a) => a.text)
+      expect(notes.join('\n')).toMatch(/Plan review skipped/)
     })
 
     it('stops for user review when the existing suite is red — no planning happens', async () => {

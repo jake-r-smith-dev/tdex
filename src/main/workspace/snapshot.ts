@@ -1,6 +1,6 @@
 import { createHash } from 'crypto'
 import { promises as fs } from 'fs'
-import { join, relative } from 'path'
+import { dirname, join, relative } from 'path'
 import type { FileChange } from '../../shared/types'
 
 const IGNORE_DIRS = new Set([
@@ -73,6 +73,27 @@ export class WorkspaceSnapshotter {
     }
     changes.sort((a, b) => a.path.localeCompare(b.path))
     return changes
+  }
+
+  /**
+   * Undo a set of detected changes: delete created files, restore the
+   * "before" content of modified/deleted ones. Used to set aside look-ahead
+   * work when the user's action invalidates it. Best effort per file.
+   */
+  async revert(changes: FileChange[]): Promise<void> {
+    for (const c of changes) {
+      const full = join(this.root, c.path)
+      try {
+        if (c.kind === 'created') {
+          await fs.rm(full, { force: true })
+        } else {
+          await fs.mkdir(dirname(full), { recursive: true })
+          await fs.writeFile(full, c.before, 'utf8')
+        }
+      } catch {
+        /* file locked or vanished — leave it; the next diff will show reality */
+      }
+    }
   }
 
   async readFile(relPath: string): Promise<string | null> {

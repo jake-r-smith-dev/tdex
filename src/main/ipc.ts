@@ -28,6 +28,18 @@ interface Session {
 
 const session: Session = { dir: '', orch: null, shotter: null }
 
+/** Phases where the user must act — worth a taskbar flash when unfocused. */
+const ATTENTION_PHASES = new Set([
+  'baseline-review',
+  'plan-review',
+  'red-review',
+  'green-review',
+  'refactor-decision',
+  'refactor-review',
+  'complete',
+  'error'
+])
+
 export function currentProjectDir(): string {
   return session.dir
 }
@@ -133,15 +145,29 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
         )
       : null
     session.shotter = shotter
+    // Nudge the taskbar/dock when a review gate appears while tdex is in the
+    // background — long harness runs mean the user has usually tabbed away.
+    let prevPhase: string | undefined
     session.orch = new TddOrchestrator(
       harness,
       runner,
       workspace,
       (snap) => {
         const win = getWindow()
-        if (win && !win.isDestroyed()) win.webContents.send(IPC.tddSnapshot, snap)
+        if (!win || win.isDestroyed()) return
+        win.webContents.send(IPC.tddSnapshot, snap)
+        if (snap.phase !== prevPhase && ATTENTION_PHASES.has(snap.phase) && !win.isFocused()) {
+          win.flashFrame(true)
+        }
+        prevPhase = snap.phase
       },
-      shotter
+      shotter,
+      {
+        parallel: payload.parallel === true,
+        vibe: payload.vibe === true,
+        kind: payload.kind === 'refactor' ? 'refactor' : 'feature',
+        skipPlanReview: payload.skipPlanReview === true
+      }
     )
 
     await session.orch.startFeature(payload.feature)
@@ -156,6 +182,10 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
         return orch.setModelConfig({ model: payload?.model, effort: payload?.effort })
       case 'set-ui-shots':
         return orch.setUiShots(payload?.enabled ?? true)
+      case 'set-parallel':
+        return orch.setParallel(payload?.enabled ?? false)
+      case 'set-vibe':
+        return orch.setVibe(payload?.enabled ?? false)
       case 'accept-baseline':
         return orch.acceptBaseline()
       case 'retry-baseline':
