@@ -1,0 +1,10 @@
+node_modules/
+out/
+dist/
+release/
+coverage/
+*.local
+.claude/settings.local.json
+.DS_Store
+Thumbs.db
+*.log
